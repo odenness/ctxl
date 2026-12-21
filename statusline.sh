@@ -12,47 +12,81 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 0
 fi
 
-# One jq pass. total_input_tokens is what's in the window now (input + cache reads/writes
-# from the latest response), not a running session total.
-read -r USED TOTAL PCT < <(jq -r '[
-    .context_window.total_input_tokens // "",
-    .context_window.context_window_size // "",
-    .context_window.used_percentage // ""
-  ] | map(tostring) | map(if . == "" then "-" else . end) | join(" ")' <<<"$INPUT" 2>/dev/null)
+CTXL_DIR="${CTXL_HOME:-$HOME/.claude/ctxl}"
+
+# A null or zeroed current_usage means we are waiting for the first response
+# after compaction. Only use the combined count if the breakdown is absent.
+# Include CR in IFS for native Windows jq.
+IFS=$' \t\r' read -r USED TOTAL HINT_1M SESSION MODEL < <(jq -r '
+  def tokens: (tonumber? // 0) | floor;
+  def prompt:
+    if has("current_usage") then
+      .current_usage | [.input_tokens, .cache_creation_input_tokens, .cache_read_input_tokens]
+      | map(tokens) | add
+    else .total_input_tokens | tokens end;
+  def key: if type == "string" and length > 0 then @uri else "-" end;
+  (.context_window | prompt) as $used |
+  (.context_window.context_window_size | tokens) as $size |
+  [
+    $used, $size,
+    (($size == 200000 and $used > $size) or
+     ([.model.id, .model.display_name] | any(strings | test("\\b1m\\b"; "i")))),
+    (.session_id | key),
+    (.model.id // .model.display_name | key)
+  ] | @tsv' <<<"$INPUT" 2>/dev/null)
+
+# Some 1M sessions report 200k again once compaction shrinks the prompt.
+# Remember only the model that confirmed 1M in this session, never its usage.
+if [[ ${CTXL_WINDOW_SIZE:-} =~ ^[1-9][0-9]*$ ]]; then
+  TOTAL=$CTXL_WINDOW_SIZE
+elif [[ ${CLAUDE_CODE_DISABLE_1M_CONTEXT:-} != 1 && ${CLAUDE_CODE_DISABLE_1M_CONTEXT:-} != true ]]; then
+  WINDOW_FILE=""
+  LAST_MODEL=""
+  if [[ -n $SESSION && $SESSION != - && -n $MODEL && $MODEL != - ]]; then
+    WINDOW_FILE="$CTXL_DIR/window-$SESSION"
+    if [[ -f $WINDOW_FILE && -r $WINDOW_FILE ]]; then LAST_MODEL=$(<"$WINDOW_FILE"); fi
+  fi
+  if [[ $TOTAL == 200000 || $TOTAL == 0 ]] &&
+     [[ $HINT_1M == true || ( -n $LAST_MODEL && $LAST_MODEL == "$MODEL" ) ]]; then
+    TOTAL=1000000
+  fi
+  if [[ $TOTAL == 1000000 && -n $WINDOW_FILE && $LAST_MODEL != "$MODEL" ]]; then
+    { mkdir -p "$CTXL_DIR" && printf '%s\n' "$MODEL" > "$WINDOW_FILE"; } 2>/dev/null
+  fi
+fi
 
 RESET=$'\033[0m'
 
-# used_percentage is null early in a session and until the first response after /compact.
-if [ -z "$PCT" ] || [ "$PCT" = "-" ] || [ "$USED" = "-" ] || [ "$TOTAL" = "-" ]; then
+if ! [[ $USED =~ ^[1-9][0-9]*$ && $TOTAL =~ ^[1-9][0-9]*$ ]]; then
   LEFT='ctx: --'; LEFT_COLORED=$LEFT
 else
-  PCT_INT=$(printf '%.0f' "$PCT")
-  # Clamp so the bar stays 10 cells even if the window is over its limit.
-  BAR_PCT=$PCT_INT
-  [ "$BAR_PCT" -gt 100 ] && BAR_PCT=100
-  [ "$BAR_PCT" -lt 0 ] && BAR_PCT=0
+  # Claude Code used_percentage can be relative to an earlier auto-compact
+  # threshold. Keep the bar, colours and percentage on the displayed window.
+  read -r PCT_INT USED_LABEL LIMIT < <(awk -v used="$USED" -v total="$TOTAL" '
+    function label(n) { return n == 1000000 ? "1M" : sprintf("%.0fk", n/1000) }
+    BEGIN {
+      pct = used >= total ? 100 : int(100 * used / total + 0.5)
+      print pct, label(used), label(total)
+    }')
 
-  FILLED=$(( BAR_PCT * 10 / 100 ))
+  FILLED=$(( PCT_INT / 10 ))
   EMPTY=$(( 10 - FILLED ))
   BAR=""
   for (( i=0; i<FILLED; i++ )); do BAR="${BAR}█"; done
   for (( i=0; i<EMPTY;  i++ )); do BAR="${BAR}░"; done
-
-  USED_K=$(awk -v n="$USED"  'BEGIN { printf "%.0fk", n/1000 }')
-  TOTAL_K=$(awk -v n="$TOTAL" 'BEGIN { printf "%.0fk", n/1000 }')
 
   if   [ "$PCT_INT" -ge 80 ]; then COLOR=$'\033[1;31m'; LABEL="⚠ ctx"
   elif [ "$PCT_INT" -ge 60 ]; then COLOR=$'\033[1;33m'; LABEL="ctx"
   else                             COLOR=$'\033[1;32m'; LABEL="ctx"
   fi
 
-  LEFT="${LABEL} [${BAR}] ${PCT_INT}% ${USED_K}/${TOTAL_K}"
+  LEFT="${LABEL} [${BAR}] ${PCT_INT}% ${USED_LABEL}/${LIMIT}"
   LEFT_COLORED="${COLOR}${LEFT}${RESET}"
 fi
 
 # ── Right side: 5-hour session usage as a filling circle ─────────────────────
 # rate_limits only exists for claude.ai Pro/Max/Ultra and only after the first response.
-read -r S_PCT S_RESET < <(jq -r '[
+IFS=$' \t\r' read -r S_PCT S_RESET < <(jq -r '[
     .rate_limits.five_hour.used_percentage // "-",
     .rate_limits.five_hour.resets_at // "-"
   ] | map(tostring) | join(" ")' <<<"$INPUT" 2>/dev/null)
@@ -60,7 +94,6 @@ read -r S_PCT S_RESET < <(jq -r '[
 RIGHT=""; RIGHT_COLORED=""
 
 # ── Optional session cost in £ (toggle with: ctxl cost) ──────────────────────
-CTXL_DIR="${CTXL_HOME:-$HOME/.claude/ctxl}"
 if [ -e "$CTXL_DIR/show-cost" ]; then
   RATE_FILE="$CTXL_DIR/gbp-rate"
   RATE=$(cat "$RATE_FILE" 2>/dev/null || true)

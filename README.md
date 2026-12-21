@@ -6,10 +6,14 @@ A context-window meter for the [Claude Code status line](https://code.claude.com
 ctx [████░░░░░░] 42% 84k/200k                   £0.95  ◔ 32% ↻2h14m
 ```
 
-**Left: context window.** Green under 60%, yellow from 60%, red with `⚠` from 80% (before
-auto-compact kicks in). Shows `ctx: --` until the first response of a session and right after `/compact`.
+**Context window (left).** The bar shows the latest prompt as a share of the full window,
+including cache reads and writes. For example, 360k tokens on a 1M window shows `36% 360k/1M`.
+The bar turns yellow at 60% and red with `⚠` at 80%. Claude Code can
+[auto-compact earlier](https://code.claude.com/docs/en/statusline#context-window-fields).
+At startup and after automatic or manual compaction, `ctx: --` means CTXL is waiting for fresh
+usage data. The next response updates the bar automatically.
 
-**Right: 5-hour session usage**, pinned to the right edge. The circle fills ○ ◔ ◑ ◕ ● as you use
+**5-hour session usage (right).** The circle fills ○ ◔ ◑ ◕ ● as you use
 your claude.ai session limit, with the time until it resets. Cyan, then yellow from 60%, red from 80%.
 Only shown on Pro / Max / Ultra plans, after the first response (Claude Code doesn't send the data otherwise).
 
@@ -43,6 +47,19 @@ Then in `~/.claude/settings.json`:
   "refreshInterval": 5
 }
 ```
+
+To update an existing installation, repeat the `cp` and `chmod` command above.
+
+## If a 1M session shows 200k
+
+Some Claude Code versions [report 200k in a 1M session](https://github.com/anthropics/claude-code/issues/73399).
+CTXL recognises a 1M model label or a prompt over 200k and remembers a 1M window for the same
+session and model across compactions. It saves only the model identifier in
+`~/.claude/ctxl/window-<session_id>`. Setting `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` disables this correction.
+
+If Claude Code reports 200k with no other clues, you can pin the display to 1M by setting
+`statusLine.command` to `"CTXL_WINDOW_SIZE=1000000 ~/.claude/statusline.sh"`.
+This affects every session using that command. It leaves Claude Code's actual limits unchanged.
 
 ## Why not just `/context`?
 
